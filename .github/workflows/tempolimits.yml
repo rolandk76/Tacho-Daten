@@ -1,6 +1,8 @@
 # Baut einmal im Monat die Tempolimit-Pakete aus OpenStreetMap und veröffentlicht sie als Release.
 # Das Bauwerkzeug liegt im privaten Repo rolandk76/Tacho; geholt wird es mit einem Nur-Lese-Schlüssel
 # (Secret TACHO_LESESCHLUESSEL). Die App liest .../releases/latest/download/manifest.json.
+# Jedes Land baut auf einem eigenen Rechner: Geofabrik bremst viele große Downloads von einer Adresse
+# stark aus, ein einzelner Rechner schafft alle Länder deshalb nicht in der erlaubten Zeit.
 name: Tempolimits
 
 on:
@@ -22,13 +24,48 @@ permissions:
 concurrency: tempolimits
 
 jobs:
-  bauen:
-    runs-on: macos-latest
-    timeout-minutes: 300
-    env:
-      GH_TOKEN: ${{ github.token }}
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      datum: ${{ steps.plan.outputs.datum }}
+      laender: ${{ steps.plan.outputs.laender }}
+      liste: ${{ steps.plan.outputs.liste }}
+      alle: ${{ steps.plan.outputs.alle }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          repository: rolandk76/Tacho
+          ref: main
+          ssh-key: ${{ secrets.TACHO_LESESCHLUESSEL }}
+          sparse-checkout: tools/speedlimits
+      - id: plan
+        env:
+          WUNSCH: ${{ inputs.laender }}
+        run: |
+          set -euo pipefail
+          ALLE="$(awk '!/^#/ && NF { print $1 }' tools/speedlimits/countries.txt | xargs)"
+          LISTE="$(echo "${WUNSCH:-$ALLE}" | xargs)"
+          for CODE in $LISTE; do
+            echo " $ALLE " | grep -q " $CODE " || { echo "::error::$CODE steht nicht in countries.txt"; exit 1; }
+          done
+          echo "datum=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+          echo "liste=$LISTE" >> "$GITHUB_OUTPUT"
+          echo "laender=$(echo "$LISTE" | tr ' ' '\n' | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+          if [ "$LISTE" = "$ALLE" ]; then echo "alle=true" >> "$GITHUB_OUTPUT"; else echo "alle=false" >> "$GITHUB_OUTPUT"; fi
+
+  bauen:
+    needs: plan
+    runs-on: macos-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        land: ${{ fromJSON(needs.plan.outputs.laender) }}
+    env:
+      DATE: ${{ needs.plan.outputs.datum }}
+      CODE: ${{ matrix.land }}
+    steps:
       - uses: actions/checkout@v4
         with:
           repository: rolandk76/Tacho
@@ -44,23 +81,65 @@ jobs:
           sudo xcode-select -s "$XCODE"
           swift --version
           brew install osmium-tool
-      - name: Pakete bauen
+      - name: Paket bauen
+        run: |
+          set -uo pipefail
+          # Der Download bricht gelegentlich ab; das Skript setzt beim nächsten Versuch neu an.
+          for VERSUCH in 1 2 3 4; do
+            if tacho/tools/speedlimits/build.sh "$CODE"; then break; fi
+            [ "$VERSUCH" -lt 4 ] || { echo "::error::$CODE: auch der vierte Versuch ist gescheitert"; exit 1; }
+            echo "$CODE: Versuch $VERSUCH gescheitert, neuer Versuch in $((VERSUCH * 2)) Minuten"
+            sleep $((VERSUCH * 120))
+          done
+          ls -l tacho/tools/speedlimits/work/out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tsl-${{ matrix.land }}
+          path: tacho/tools/speedlimits/work/out/${{ matrix.land }}.tsl
+          if-no-files-found: error
+          retention-days: 3
+
+  veroeffentlichen:
+    needs: [plan, bauen]
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DATE: ${{ needs.plan.outputs.datum }}
+      LAENDER: ${{ needs.plan.outputs.liste }}
+      OUT: tacho/tools/speedlimits/work/out
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: rolandk76/Tacho
+          ref: main
+          ssh-key: ${{ secrets.TACHO_LESESCHLUESSEL }}
+          path: tacho
+          sparse-checkout: |
+            tools/speedlimits
+            TachoCore
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tsl-*
+          merge-multiple: true
+          path: tacho/tools/speedlimits/work/out
+      - name: Neuestes Xcode wählen, osmium einrichten
+        run: |
+          XCODE="$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)"
+          sudo xcode-select -s "$XCODE"
+          brew install osmium-tool
+      - name: Übersicht bauen
+        # Die Pakete liegen schon vor; das Skript überspringt sie und schreibt nur manifest.json.
         run: |
           set -euo pipefail
-          ALLE="$(awk '!/^#/ && NF { print $1 }' tacho/tools/speedlimits/countries.txt | xargs)"
-          LAENDER="${{ inputs.laender }}"
-          LAENDER="${LAENDER:-$ALLE}"
-          DATE="$(date -u +%F)"
-          echo "ALLE=$ALLE" >> "$GITHUB_ENV"
-          echo "LAENDER=$LAENDER" >> "$GITHUB_ENV"
-          echo "DATE=$DATE" >> "$GITHUB_ENV"
-          DATE="$DATE" BASE="https://github.com/$GITHUB_REPOSITORY/releases/download/$DATE" \
-            tacho/tools/speedlimits/build.sh $LAENDER
-          ls -l tacho/tools/speedlimits/work/out
+          BASE="https://github.com/$GITHUB_REPOSITORY/releases/download/$DATE" \
+            tacho/tools/speedlimits/build.sh $LAENDER | tee bau.log
+          if grep -q ": lade " bau.log; then echo "::error::Ein Paket fehlte und wäre neu geladen worden"; exit 1; fi
+          ls -l "$OUT"
       - name: Pakete prüfen
         run: |
           set -euo pipefail
-          OUT=tacho/tools/speedlimits/work/out
           gh release view --repo "$GITHUB_REPOSITORY" --json assets > alt.json 2>/dev/null || echo '{"assets":[]}' > alt.json
           for CODE in $LAENDER; do
             FILE="$OUT/$CODE.tsl"
@@ -75,16 +154,16 @@ jobs:
             fi
           done
       - name: Release veröffentlichen
-        if: (github.event_name == 'schedule' || inputs.veroeffentlichen) && env.LAENDER == env.ALLE
+        if: (github.event_name == 'schedule' || inputs.veroeffentlichen) && needs.plan.outputs.alle == 'true'
         run: |
           set -euo pipefail
-          gh release create "$DATE" tacho/tools/speedlimits/work/out/* --repo "$GITHUB_REPOSITORY" \
+          gh release create "$DATE" "$OUT"/* --repo "$GITHUB_REPOSITORY" \
             --title "Tempolimits $DATE" --latest \
             --notes "Tempolimit-Pakete für Tacho, Stand $DATE. Kartendaten © OpenStreetMap-Mitwirkende, Lizenz ODbL."
       - name: Stand festhalten
         # Ein Commit im Monat hält außerdem den Zeitplan am Leben: GitHub schaltet geplante Läufe in
         # öffentlichen Repos nach 60 Tagen ohne Änderung ab.
-        if: (github.event_name == 'schedule' || inputs.veroeffentlichen) && env.LAENDER == env.ALLE
+        if: (github.event_name == 'schedule' || inputs.veroeffentlichen) && needs.plan.outputs.alle == 'true'
         run: |
           echo "$DATE" > STAND.txt
           git config user.name "github-actions[bot]"
