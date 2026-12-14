@@ -1,0 +1,94 @@
+# Baut einmal im Monat die Tempolimit-Pakete aus OpenStreetMap und veröffentlicht sie als Release.
+# Das Bauwerkzeug liegt im privaten Repo rolandk76/Tacho; geholt wird es mit einem Nur-Lese-Schlüssel
+# (Secret TACHO_LESESCHLUESSEL). Die App liest .../releases/latest/download/manifest.json.
+name: Tempolimits
+
+on:
+  schedule:
+    - cron: "17 3 1 * *"   # am 1. jedes Monats, 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      laender:
+        description: "Länder (leer = alle aus countries.txt)"
+        default: ""
+      veroeffentlichen:
+        description: "Als Release veröffentlichen (nur bei allen Ländern)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency: tempolimits
+
+jobs:
+  bauen:
+    runs-on: macos-latest
+    timeout-minutes: 300
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: rolandk76/Tacho
+          ref: main
+          ssh-key: ${{ secrets.TACHO_LESESCHLUESSEL }}
+          path: tacho
+          sparse-checkout: |
+            tools/speedlimits
+            TachoCore
+      - name: Neuestes Xcode wählen, osmium einrichten
+        run: |
+          XCODE="$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)"
+          sudo xcode-select -s "$XCODE"
+          swift --version
+          brew install osmium-tool
+      - name: Pakete bauen
+        run: |
+          set -euo pipefail
+          ALLE="$(awk '!/^#/ && NF { print $1 }' tacho/tools/speedlimits/countries.txt | xargs)"
+          LAENDER="${{ inputs.laender }}"
+          LAENDER="${LAENDER:-$ALLE}"
+          DATE="$(date -u +%F)"
+          echo "ALLE=$ALLE" >> "$GITHUB_ENV"
+          echo "LAENDER=$LAENDER" >> "$GITHUB_ENV"
+          echo "DATE=$DATE" >> "$GITHUB_ENV"
+          DATE="$DATE" BASE="https://github.com/$GITHUB_REPOSITORY/releases/download/$DATE" \
+            tacho/tools/speedlimits/build.sh $LAENDER
+          ls -l tacho/tools/speedlimits/work/out
+      - name: Pakete prüfen
+        run: |
+          set -euo pipefail
+          OUT=tacho/tools/speedlimits/work/out
+          gh release view --repo "$GITHUB_REPOSITORY" --json assets > alt.json 2>/dev/null || echo '{"assets":[]}' > alt.json
+          for CODE in $LAENDER; do
+            FILE="$OUT/$CODE.tsl"
+            [ -s "$FILE" ] || { echo "::error::$CODE.tsl fehlt oder ist leer"; exit 1; }
+            grep -q "\"$CODE\"" "$OUT/manifest.json" || { echo "::error::$CODE fehlt in manifest.json"; exit 1; }
+            NEU="$(stat -f %z "$FILE")"
+            ALT="$(jq -r --arg n "$CODE.tsl" '[.assets[] | select(.name == $n) | .size][0] // 0' alt.json)"
+            echo "$CODE: $NEU Bytes (vorher $ALT)"
+            # Ein Paket, das gegenüber dem letzten Release um mehr als ein Fünftel schrumpft, ist verdächtig.
+            if [ "$ALT" -gt 0 ] && [ $((NEU * 5)) -lt $((ALT * 4)) ]; then
+              echo "::error::$CODE.tsl ist um mehr als 20 % kleiner als im letzten Release"; exit 1
+            fi
+          done
+      - name: Release veröffentlichen
+        if: (github.event_name == 'schedule' || inputs.veroeffentlichen) && env.LAENDER == env.ALLE
+        run: |
+          set -euo pipefail
+          gh release create "$DATE" tacho/tools/speedlimits/work/out/* --repo "$GITHUB_REPOSITORY" \
+            --title "Tempolimits $DATE" --latest \
+            --notes "Tempolimit-Pakete für Tacho, Stand $DATE. Kartendaten © OpenStreetMap-Mitwirkende, Lizenz ODbL."
+      - name: Stand festhalten
+        # Ein Commit im Monat hält außerdem den Zeitplan am Leben: GitHub schaltet geplante Läufe in
+        # öffentlichen Repos nach 60 Tagen ohne Änderung ab.
+        if: (github.event_name == 'schedule' || inputs.veroeffentlichen) && env.LAENDER == env.ALLE
+        run: |
+          echo "$DATE" > STAND.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add STAND.txt
+          git commit -m "Stand $DATE"
+          git push
