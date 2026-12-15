@@ -2,7 +2,7 @@
 # Das Bauwerkzeug liegt im privaten Repo rolandk76/Tacho; geholt wird es mit einem Nur-Lese-Schlüssel
 # (Secret TACHO_LESESCHLUESSEL). Die App liest .../releases/latest/download/manifest.json.
 # Jedes Land läuft einzeln: Laden und Vorfiltern auf einem Linux-Rechner, Paketbau auf einem Mac.
-# Auf den Mac-Rechnern bremst Geofabrik die Downloads so stark, dass ein Lauf nicht fertig wird.
+# Geofabrik liefert zeitweise so langsam, dass ein Rechner allein nicht in der erlaubten Zeit fertig wird.
 name: Tempolimits
 
 on:
@@ -54,11 +54,11 @@ jobs:
           if [ "$LISTE" = "$ALLE" ]; then echo "alle=true" >> "$GITHUB_OUTPUT"; else echo "alle=false" >> "$GITHUB_OUTPUT"; fi
 
   laden:
-    # Laden und Vorfiltern auf Linux-Rechnern: Dort bremst Geofabrik nicht, und der Mac-Rechner bekommt
-    # nur noch den kleinen Straßenauszug.
+    # Laden und Vorfiltern auf Linux-Rechnern: Davon laufen alle Länder gleichzeitig, und der Mac-Rechner
+    # bekommt nur noch den kleinen Straßenauszug.
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 350   # Geofabrik liefert zeitweise unter 1 MB/s; Frankreich hat fast 5 GB
     strategy:
       fail-fast: false
       matrix:
@@ -80,7 +80,7 @@ jobs:
           KINDS="$(sed -n 's/^KINDS="\(.*\)"$/\1/p' tools/speedlimits/build.sh)"
           [ -n "$SOURCE" ] && [ -n "$KINDS" ]
           echo "$CODE: lade https://download.geofabrik.de/$SOURCE-latest.osm.pbf"
-          curl -fL --retry 5 --retry-all-errors --retry-delay 60 --no-progress-meter \
+          curl -fL -C - --retry 8 --retry-all-errors --retry-delay 60 --no-progress-meter \
             -A "Tacho-Daten-Aufbereitung" -o land.osm.pbf "https://download.geofabrik.de/$SOURCE-latest.osm.pbf"
           ls -l land.osm.pbf
           osmium tags-filter land.osm.pbf "w/highway=$KINDS" -o "$CODE-strassen.osm.pbf"
