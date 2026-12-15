@@ -58,7 +58,7 @@ jobs:
     # bekommt nur noch den kleinen Straßenauszug.
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 350   # Geofabrik liefert zeitweise unter 1 MB/s; Frankreich hat fast 5 GB
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -79,9 +79,18 @@ jobs:
           SOURCE="$(awk -v c="$CODE" '$1 == c { print $2 }' tools/speedlimits/countries.txt)"
           KINDS="$(sed -n 's/^KINDS="\(.*\)"$/\1/p' tools/speedlimits/build.sh)"
           [ -n "$SOURCE" ] && [ -n "$KINDS" ]
-          echo "$CODE: lade https://download.geofabrik.de/$SOURCE-latest.osm.pbf"
-          curl -fL -C - --retry 8 --retry-all-errors --retry-delay 60 --no-progress-meter \
-            -A "Tacho-Daten-Aufbereitung" -o land.osm.pbf "https://download.geofabrik.de/$SOURCE-latest.osm.pbf"
+          # Geofabrik ist die Hauptquelle, bremst oder kappt Verbindungen von GitHub-Rechnern aber zeitweise.
+          # Bleibt der Download dort 3 Minuten unter 1,5 MB/s oder bricht ab, kommt derselbe Länderauszug
+          # von OpenStreetMap France (gleiche Pfade, höchstens ein paar Tage älter).
+          lade() { curl -fL --no-progress-meter -A "Tacho-Daten-Aufbereitung" -o land.osm.pbf "$@"; }
+          GEOFABRIK="https://download.geofabrik.de/$SOURCE-latest.osm.pbf"
+          OSMFR="https://download.openstreetmap.fr/extracts/$SOURCE-latest.osm.pbf"
+          echo "$CODE: lade $GEOFABRIK"
+          if ! lade --retry 2 --retry-delay 30 --speed-limit 1500000 --speed-time 180 "$GEOFABRIK"; then
+            echo "$CODE: Geofabrik zu langsam oder nicht erreichbar, lade $OSMFR"
+            rm -f land.osm.pbf
+            lade -C - --retry 8 --retry-all-errors --retry-delay 60 "$OSMFR"
+          fi
           ls -l land.osm.pbf
           osmium tags-filter land.osm.pbf "w/highway=$KINDS" -o "$CODE-strassen.osm.pbf"
           ls -l "$CODE-strassen.osm.pbf"
